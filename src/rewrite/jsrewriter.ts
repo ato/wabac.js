@@ -1,6 +1,7 @@
 import { type RWOpts } from "../types";
 import { type Rule, RxRewriter } from "./rxrewriter";
 import * as acorn from "acorn";
+import { JSParseError, rewriteJSAST } from "./jsastrewriter";
 
 type HoistEntry = {
   name: string;
@@ -205,9 +206,14 @@ const DEFAULT_RULES = createJSRules();
 
 // ===========================================================================
 class JSRewriter extends RxRewriter {
+  // Whether to rewrite with the parser-based rewriter in jsastrewriter.ts.
+  // The regex rules below are still used for scripts that don't parse.
+  static useAST = true;
+
   readonly extraRules: Rule[];
   readonly firstBuff: string;
   readonly lastBuff: string;
+  private extraRewriter: RxRewriter | null = null;
 
   constructor(extraRules: Rule[] = []) {
     super();
@@ -346,6 +352,14 @@ if (!self.__WB_pmw) { self.__WB_pmw = function(obj) { this.__WB_source = obj; re
   }
 
   override rewrite(text: string, opts: RWOpts) {
+    if (JSRewriter.useAST) {
+      try {
+        return this.rewriteAST(text, opts);
+      } catch (e) {
+        if (!(e instanceof JSParseError)) throw e;
+      }
+    }
+
     if (opts.isModule === undefined) {
       switch (this.detectModuleOrStrict(text)) {
         case "module":
@@ -465,6 +479,15 @@ if (!self.__WB_pmw) { self.__WB_pmw = function(obj) { this.__WB_source = obj; re
     }
 
     return newText;
+  }
+
+  rewriteAST(text: string, opts: RWOpts) {
+    // domain-specific rules are text replacements, so they run first
+    if (this.extraRules.length) {
+      this.extraRewriter ??= new RxRewriter(this.extraRules);
+      text = this.extraRewriter.rewrite(text, { ...opts });
+    }
+    return rewriteJSAST(text, opts);
   }
 
   getESMImportRule(): Rule {

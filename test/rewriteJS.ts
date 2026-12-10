@@ -1,13 +1,36 @@
 import test from "ava";
 
 import { doRewrite } from "./helpers/index.js";
+import { JSRewriter } from "../src/rewrite/jsrewriter";
+
+// The expected output, or a { regex, ast } pair where the regex rules and the
+// AST rewriter deliberately differ. These tests use the AST rewriter, the
+// default; rewriteJSWithRegex.ts runs them again with the regex rules.
+type Expected = string | { regex: string; ast: string };
+
+function pick(expected: Expected) {
+  if (typeof expected === "string") return expected;
+  return JSRewriter.useAST ? expected.ast : expected.regex;
+}
+
+// At module top level `this` is undefined, so the AST rewriter leaves it
+// alone.
+function moduleThis(expected: string): Expected {
+  return {
+    regex: expected,
+    ast: expected.replaceAll(
+      "_____WB$wombat$check$this$function_____(this)",
+      "this",
+    ),
+  };
+}
 
 // ===========================================================================
 const rewriteJS = test.macro({
   async exec(
     t,
     content: string,
-    expected: string,
+    expectedOrPair: Expected,
     useBaseRules: boolean | undefined = false,
     url: string | undefined = "https://example.com/some/path/index.html",
   ): Promise<void> {
@@ -18,6 +41,7 @@ const rewriteJS = test.macro({
       url,
     });
 
+    let expected = pick(expectedOrPair);
     if (!expected) {
       expected = content;
     }
@@ -35,7 +59,7 @@ const rewriteJSWrapped = test.macro({
   async exec(
     t,
     content: string,
-    expected: string,
+    expectedOrPair: Expected,
     useBaseRules: boolean | undefined = false,
   ) {
     const { text: actual } = await doRewrite({
@@ -44,6 +68,7 @@ const rewriteJSWrapped = test.macro({
       useBaseRules,
     });
 
+    let expected = pick(expectedOrPair);
     if (!expected) {
       expected = content;
     }
@@ -61,7 +86,7 @@ const rewriteJSImport = test.macro({
   async exec(
     t,
     content: string,
-    expected: string,
+    expectedOrPair: Expected,
     useBaseRules: boolean | undefined = false,
   ) {
     const { text: actual } = await doRewrite({
@@ -70,6 +95,7 @@ const rewriteJSImport = test.macro({
       useBaseRules,
     });
 
+    let expected = pick(expectedOrPair);
     if (!expected) {
       expected = content;
     }
@@ -161,22 +187,29 @@ test(
   `a = 5
 
 this.location = x;`,
-  `a = 5
+  // the AST rewriter adds no `;`, which is only needed by a replacement that
+  // starts with `(`
+  {
+    regex: `a = 5
 
 ;_____WB$wombat$check$this$function_____(this).location = x;`,
+    ast: `a = 5
+
+_____WB$wombat$check$this$function_____(this).location = x;`,
+  },
 );
 
-test(
-  rewriteJS,
-  "stmt  \n   this.location = 'x';",
-  "stmt  \n   ;_____WB$wombat$check$this$function_____(this).location = 'x';",
-);
+test(rewriteJS, "stmt  \n   this.location = 'x';", {
+  regex:
+    "stmt  \n   ;_____WB$wombat$check$this$function_____(this).location = 'x';",
+  ast: "stmt  \n   _____WB$wombat$check$this$function_____(this).location = 'x';",
+});
 
-test(
-  rewriteJS,
-  "stmt$  \n   this.location = 'x';",
-  "stmt$  \n   ;_____WB$wombat$check$this$function_____(this).location = 'x';",
-);
+test(rewriteJS, "stmt$  \n   this.location = 'x';", {
+  regex:
+    "stmt$  \n   ;_____WB$wombat$check$this$function_____(this).location = 'x';",
+  ast: "stmt$  \n   _____WB$wombat$check$this$function_____(this).location = 'x';",
+});
 
 test(
   rewriteJS,
@@ -232,12 +265,13 @@ test(
   "",
 );
 
-// no location override, since global location is being assigned to
-test(
-  rewriteJS,
-  "const location = foo.location",
-  wrapScriptNoLocationOverride("const location = foo.location"),
-);
+// The regex rules leave out the location override because the global is
+// assigned to. The AST rewriter sees that `location` is a parameter, so no
+// global is used and no wrapper is needed.
+test(rewriteJS, "const location = foo.location", {
+  regex: wrapScriptNoLocationOverride("const location = foo.location"),
+  ast: "",
+});
 
 test(
   rewriteJS,
@@ -255,7 +289,10 @@ test(
   "function() { const location = _____WB$wombat$check$this$function_____(this).location; }",
 );
 
-test(rewriteJSWrapped, 'location => "http://example.com/"', "");
+test(rewriteJS, 'location => "http://example.com/"', {
+  regex: wrapScript('location => "http://example.com/"'),
+  ast: "",
+});
 
 // acorn fails here, but is ignorable
 test(
@@ -264,19 +301,9 @@ test(
   " location = ((self.__WB_check_loc && self.__WB_check_loc(location, arguments)) || {}).maybeHref = http://example.com/2",
 );
 
-test(
-  rewriteJS,
-  `
-  class A {}
-  const B = 5;
-  let C = 4;
-  var D = 3;
-  function E() {}
-  async function* F() {}
-
-  location = "http://example.com/2"`,
-
-  `let C;
+// The AST rewriter passes `arguments` to __WB_check_loc at top level too,
+// where the wrapper declares it.
+const HOIST_EXPECTED = `let C;
 ${wrapScriptOpen(`
   class A {}
   const B = 5;
@@ -297,7 +324,23 @@ let A = self.___WB_hoist_A; delete self.___WB_hoist_A;
 const B = self.___WB_hoist_B; delete self.___WB_hoist_B;
 var E = self.___WB_hoist_E; delete self.___WB_hoist_E;
 var F = self.___WB_hoist_F; delete self.___WB_hoist_F;
-`,
+`;
+
+test(
+  rewriteJS,
+  `
+  class A {}
+  const B = 5;
+  let C = 4;
+  var D = 3;
+  function E() {}
+  async function* F() {}
+
+  location = "http://example.com/2"`,
+  {
+    regex: HOIST_EXPECTED,
+    ast: HOIST_EXPECTED.replace("location, [])", "location, arguments)"),
+  },
 );
 
 test(
@@ -427,12 +470,14 @@ import "foo";
 
 a = this.location`,
 
-  `\
+  moduleThis(
+    `\
 
 import "foo";
 
 a = _____WB$wombat$check$this$function_____(this).location\
 `,
+  ),
 );
 
 // dynamic import rewrite (non-module)
@@ -485,11 +530,13 @@ a = this.location
 export const b = 1;
 `,
 
-  `\
+  moduleThis(
+    `\
 a = _____WB$wombat$check$this$function_____(this).location
 
 export const b = 1;
 `,
+  ),
 );
 
 test(
@@ -500,11 +547,13 @@ a = this.location
 export let b = 1;
 `,
 
-  `\
+  moduleThis(
+    `\
 a = _____WB$wombat$check$this$function_____(this).location
 
 export let b = 1;
 `,
+  ),
 );
 
 test(
@@ -515,11 +564,13 @@ a = this.location
 export var b = 1;
 `,
 
-  `\
+  moduleThis(
+    `\
 a = _____WB$wombat$check$this$function_____(this).location
 
 export var b = 1;
 `,
+  ),
 );
 
 test(
@@ -530,11 +581,13 @@ a = this.location
 export function b() {}
 `,
 
-  `\
+  moduleThis(
+    `\
 a = _____WB$wombat$check$this$function_____(this).location
 
 export function b() {}
 `,
+  ),
 );
 
 test(
@@ -545,11 +598,13 @@ a = this.location
 export async function b() {}
 `,
 
-  `\
+  moduleThis(
+    `\
 a = _____WB$wombat$check$this$function_____(this).location
 
 export async function b() {}
 `,
+  ),
 );
 
 test(
@@ -560,11 +615,13 @@ a = this.location
 export * from "./other.js";
 `,
 
-  `\
+  moduleThis(
+    `\
 a = _____WB$wombat$check$this$function_____(this).location
 
 export * from "http://localhost:8080/prefix/20201226101010esm_/https://example.com/some/path/other.js";
 `,
+  ),
 );
 
 // rewrite import same line
@@ -679,11 +736,17 @@ test(rewriteJSWrapped, "window.eval(a)", "");
 
 test(rewriteJSWrapped, "x = window.eval; x(a);", "");
 
-test(rewriteJSWrapped, "this. location = 'http://example.com/'", "");
+test(rewriteJS, "this. location = 'http://example.com/'", {
+  regex: wrapScript("this. location = 'http://example.com/'"),
+  ast: "_____WB$wombat$check$this$function_____(this). location = 'http://example.com/'",
+});
 
 test(rewriteJSWrapped, "abc-location = http://example.com/", "");
 
-test(rewriteJSWrapped, "func(location = 0)", "");
+test(rewriteJSWrapped, "func(location = 0)", {
+  regex: "",
+  ast: "func(location = ((self.__WB_check_loc && self.__WB_check_loc(location, arguments)) || {}).maybeHref = 0)",
+});
 
 test(rewriteJS, "obj = { eval : 1 }", "");
 
